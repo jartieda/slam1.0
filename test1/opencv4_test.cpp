@@ -50,6 +50,29 @@ public:
         return 4;
     }
 };
+
+class QuadrantTracker : public SLAM::CTracker {
+public:
+    std::vector<cv::Vec3i> candidates;
+    int calls = 0;
+    void Match(IplImage *) {}
+    int getFeatDim() { return 1; }
+    void Descriptor(IplImage *, CvPoint *, int, int *) {}
+    int Init(IplImage *, int **keys, CvMat **points)
+    {
+        ++calls;
+        int count = static_cast<int>(candidates.size());
+        *keys = count ? new int[count] : 0;
+        *points = count ? cvCreateMat(count, 4, CV_32FC1) : 0;
+        for (int i=0; i<count; ++i) {
+            (*keys)[i] = i*30;
+            for (int j=0; j<3; ++j)
+                cvmSet(*points, i, j, candidates[i][j]);
+            cvmSet(*points, i, 3, 0);
+        }
+        return count;
+    }
+};
 }
 
 int main()
@@ -129,6 +152,112 @@ int main()
         replacementMap.bbdd.size() != 3 ||
         replacementMap.bbdd.back()->pto.x != 200) {
         std::cerr << "Replacement must respect capacity and ignore stale invisible positions\n";
+        return 1;
+    }
+
+    QuadrantTracker quadrantTracker;
+    quadrantTracker.candidates = {
+        cv::Vec3i(200, 150, 10), cv::Vec3i(400, 100, 1),
+        cv::Vec3i(400, 100, 10), cv::Vec3i(100, 300, 10),
+        cv::Vec3i(400, 300, 10), cv::Vec3i(500, 300, 10)
+    };
+    SLAM::CMap quadrantMap;
+    for (int i=0; i<30; ++i) {
+        quadrantMap.add_key(cvPoint(40+i*5, 50), replacementKey, 1);
+        quadrantMap.bbdd.back()->state = SLAM::st_inited;
+    }
+    quadrantMap.add_key(cvPoint(400,100), replacementKey, 1);
+    quadrantMap.bbdd.back()->state = SLAM::st_no_view;
+    --quadrantMap.visible;
+    SLAM::CUpdater quadrantUpdater;
+    quadrantUpdater.setMap(&quadrantMap);
+    quadrantUpdater.setDataCam(&camera);
+    quadrantUpdater.setTracker(&quadrantTracker);
+    if (quadrantUpdater.Add(0, 0) != 3 || quadrantMap.visible != 33) {
+        std::cerr << "Empty quadrants should be filled even at the global limit\n";
+        return 1;
+    }
+    int calls = quadrantTracker.calls;
+    if (quadrantUpdater.Add(0, 0) != 0 || quadrantTracker.calls != calls) {
+        std::cerr << "Pending points should prevent repeated quadrant additions\n";
+        return 1;
+    }
+
+    SLAM::CMap priorityMap;
+    QuadrantTracker priorityTracker;
+    priorityTracker.candidates = {
+        cv::Vec3i(100,100,10), cv::Vec3i(200,100,10),
+        cv::Vec3i(320,100,10), cv::Vec3i(100,240,10),
+        cv::Vec3i(320,240,10)
+    };
+    SLAM::CUpdater priorityUpdater;
+    priorityUpdater.setMap(&priorityMap);
+    priorityUpdater.setDataCam(&camera);
+    priorityUpdater.setTracker(&priorityTracker);
+    priorityUpdater.num_feat_max = 4;
+    if (priorityUpdater.Add(0, 0) != 4 || priorityMap.visible != 4) {
+        std::cerr << "Quadrants should be prioritized before ordinary replenishment\n";
+        return 1;
+    }
+    bool quadrants[4] = {};
+    for (std::list<SLAM::CElempunto*>::iterator it=priorityMap.bbdd.begin();
+         it!=priorityMap.bbdd.end(); ++it)
+        quadrants[((*it)->pto.x>=320 ? 1 : 0) + ((*it)->pto.y>=240 ? 2 : 0)] = true;
+    if (!quadrants[0] || !quadrants[1] || !quadrants[2] || !quadrants[3]) {
+        std::cerr << "Expected one point in each quadrant, including midpoint boundaries\n";
+        return 1;
+    }
+
+    SLAM::CMap unavailableMap;
+    QuadrantTracker unavailableTracker;
+    unavailableTracker.candidates = {cv::Vec3i(400,100,1), cv::Vec3i(100,100,10)};
+    for (int i=0; i<8; ++i) {
+        unavailableMap.add_key(cvPoint(40+i*5,50), replacementKey, 1);
+        unavailableMap.bbdd.back()->state = SLAM::st_inited;
+    }
+    SLAM::CUpdater unavailableUpdater;
+    unavailableUpdater.setMap(&unavailableMap);
+    unavailableUpdater.setDataCam(&camera);
+    unavailableUpdater.setTracker(&unavailableTracker);
+    if (unavailableUpdater.Add(0, 0) != 0 || unavailableTracker.calls != 2 ||
+        unavailableMap.visible != 8) {
+        std::cerr << "Unavailable or low-quality candidates must not fill a quadrant\n";
+        return 1;
+    }
+
+    SLAM::CMap refillMap;
+    for (int i=0; i<4; ++i) {
+        refillMap.add_key(cvPoint(50+(i%2)*320,50+(i/2)*240), replacementKey, 1);
+        refillMap.bbdd.back()->state = SLAM::st_inited;
+    }
+    QuadrantTracker refillTracker;
+    refillTracker.candidates = {
+        cv::Vec3i(200,100,10), cv::Vec3i(200,180,10), cv::Vec3i(500,100,10)
+    };
+    SLAM::CUpdater refillUpdater;
+    refillUpdater.setMap(&refillMap);
+    refillUpdater.setDataCam(&camera);
+    refillUpdater.setTracker(&refillTracker);
+    refillUpdater.num_feat_max = 6;
+    if (refillUpdater.Add(0, 0) != 2 || refillMap.visible != 6) {
+        std::cerr << "Ordinary replenishment must still respect the global limit\n";
+        return 1;
+    }
+
+    SLAM::CMap cappedMap;
+    for (int i=0; i<8; ++i) {
+        cappedMap.add_key(cvPoint(40+i*5,50), replacementKey, 1);
+        cappedMap.bbdd.back()->state = SLAM::st_inited;
+    }
+    SLAM::CUpdater cappedUpdater;
+    cappedUpdater.setMap(&cappedMap);
+    cappedUpdater.setDataCam(&camera);
+    cappedUpdater.setTracker(&priorityTracker);
+    cappedUpdater.num_feat_max = 4;
+    calls = priorityTracker.calls;
+    if (cappedUpdater.Add(0, 0) != 0 || cappedMap.visible != 8 ||
+        priorityTracker.calls != calls) {
+        std::cerr << "Quadrant replenishment must respect the bounded excess\n";
         return 1;
     }
     float rotation[] = {0.1f, -0.2f, 0.05f};

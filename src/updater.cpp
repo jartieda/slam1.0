@@ -19,6 +19,26 @@ void on_mouse( int event, int x, int y, int flags, void* param )
 }
 namespace SLAM{
 
+namespace {
+int quadrant(double x, double y, int width, int height)
+{
+  if (x < 0 || y < 0 || x >= width || y >= height)
+    return -1;
+  return (x >= width / 2.0 ? 1 : 0) + (y >= height / 2.0 ? 2 : 0);
+}
+
+void occupied_quadrants(CMap *map, CDataCam *camera, bool occupied[4])
+{
+  for (int i=0; i<4; ++i)
+    occupied[i]=false;
+  for (list<CElempunto*>::iterator it=map->bbdd.begin(); it!=map->bbdd.end(); ++it)
+    if ((*it)->state != st_no_view) {
+      int q=quadrant((*it)->pto.x, (*it)->pto.y, camera->frame_width, camera->frame_height);
+      if (q >= 0)
+        occupied[q]=true;
+    }
+}
+}
 
 
 
@@ -376,7 +396,8 @@ int CUpdater::update()
 
 
 
-int CUpdater::busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan)
+int CUpdater::busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan,
+                                         bool priorizar_cuadrantes, bool completar)
 {
   if (faltan <= 0)
     return 0;
@@ -404,10 +425,21 @@ int CUpdater::busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan)
    int insert=0;
    int surf_encontrado=0;
    unsigned char key[dim];
-   while (j<count && insert<faltan)
+   bool occupied[4];
+   occupied_quadrants(pMap, pDataCam, occupied);
+   const int passes=priorizar_cuadrantes ? 2 : 1;
+   for (int pass=0; pass<passes; ++pass)
      {
-       if(j<count){
-         do {
+       const bool quadrant_pass=priorizar_cuadrantes && pass==0;
+       if (!quadrant_pass && !completar)
+         break;
+       for (j=0; j<count && insert<faltan; ++j) {
+            if (!quadrant_pass && priorizar_cuadrantes && pMap->visible>=num_feat_max)
+              break;
+            int q=quadrant(cvmGet(points,j,0), cvmGet(points,j,1),
+                           pDataCam->frame_width, pDataCam->frame_height);
+            if (quadrant_pass && (q<0 || occupied[q]))
+              continue;
             encontrado=true;
 
 
@@ -505,11 +537,10 @@ int CUpdater::busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan)
                    pMap->add_key(cvPoint((int)cvmGet(points,j,0),
                                          (int)cvmGet(points,j,1)),key,dim);
                    insert++;
+                   if (q>=0) occupied[q]=true;
                  }
-               j++;
-       }while(!encontrado && j<count);
-      }//endif
-    }//end for
+       }
+     }
 cout<<"surf: "<< "encontrados: "<< surf_encontrado<< " aceptados: "<<insert<<endl;
      delete[] keys;
      delete[] keys2;
@@ -529,7 +560,11 @@ int CUpdater::Add(IplImage *f,IplImage *f2)
   int cornercount;
 
   int inited_vis=0;
-  int inited_no_vis=0;
+  bool occupied[4];
+  occupied_quadrants(pMap, pDataCam, occupied);
+  bool missing_quadrant=false;
+  for (int i=0; i<4; ++i)
+    if (!occupied[i]) missing_quadrant=true;
 
   for ( list<CElempunto*>::iterator It=pMap->bbdd.begin();
         It != pMap->bbdd.end(); It++ )
@@ -537,17 +572,15 @@ int CUpdater::Add(IplImage *f,IplImage *f2)
       if ((*It)->state==st_inited){
         inited_vis++;
       }
-      if ((*It)->state==st_no_view){
-        inited_no_vis++;
-      }
     }
 
   cornercount=num_feat_min-inited_vis;//bbdd.size();
   cout<< "faltan "<<cornercount<<"esquinas"<<num_feat_min<<" "<<pMap->visible<<endl;
   int insert=0;
-  if (cornercount>0)
+  if (cornercount>0 || missing_quadrant)
     {
-      insert = busca_posibles_para_anadir(f,f2,num_feat_max-pMap->visible);
+      insert = busca_posibles_para_anadir(f,f2,num_feat_max+4-pMap->visible,
+                                         true,cornercount>0);
     }
   return insert;
 }

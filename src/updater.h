@@ -47,7 +47,8 @@ CModelCam *pModelCam;
 CTracker *pTracker;
 int update();
 int busca_esquinas(IplImage *f,CvPoint* pts,int count);
-int busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan);
+int busca_posibles_para_anadir(IplImage *f,IplImage *f2,int faltan,
+                              bool priorizar_cuadrantes=false, bool completar=true);
 
 int Add(IplImage *f,IplImage *f2);
 int AddByHand(IplImage *f);

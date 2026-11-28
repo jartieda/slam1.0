@@ -514,7 +514,12 @@ are stored in `build/`. `make clean` removes build files, but not results in
 `output/`.
 `make check` verifies projection, rotation derivatives without distortion,
 Harris and SURF tracking, new-point covariance, observation rejection, and
-Kalman matrix resizing. The JNI interface remains disabled; the Makefile does
+Kalman matrix resizing. New-point replenishment first tries to cover empty image
+quadrants, counting visible and pending points. It can exceed `num_feat_max`
+by up to four points for quadrant coverage, but still applies the existing
+matching, border, quality and separation checks. If no suitable candidate is
+available, a quadrant can remain empty. The usual global replenishment remains
+limited to `num_feat_max`. The JNI interface remains disabled; the Makefile does
 not link Java.
 
 ### Code::Blocks / Windows
