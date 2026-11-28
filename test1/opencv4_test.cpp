@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <sstream>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 void require_close(double actual, double expected, double tolerance)
@@ -383,7 +385,8 @@ int main()
 
     SLAM::CMap gateMap;
     for (int i=0; i<3; ++i) {
-        gateMap.add_key(cvPoint(i == 2 ? 420 : 320,240), descriptor, 100);
+        const int observedX = i == 0 ? 323 : (i == 2 ? 324 : 320);
+        gateMap.add_key(cvPoint(observedX,240), descriptor, 100);
         SLAM::CElempunto *point = gateMap.bbdd.back();
         point->state = i == 1 ? SLAM::st_no_view : SLAM::st_inited;
         point->theta = point->phi = 0;
@@ -398,6 +401,21 @@ int main()
     model.setMap(&gateMap);
     model.setDataCam(&camera);
     SLAM::CFreeCam vehicle;
+    CvMat *freeCameraNoise = vehicle.getProcessNoiseCov();
+    for (int i=0; i<3; ++i) {
+        if (cvmGet(freeCameraNoise,2*i,2*i) > 0.07 ||
+            cvmGet(freeCameraNoise,2*i+1,2*i+1) != 0) {
+            std::cerr << "Free-camera translation noise exceeds observed frame motion\n";
+            return 1;
+        }
+    }
+    for (int i=3; i<6; ++i) {
+        if (cvmGet(freeCameraNoise,2*i,2*i) > 0.01 ||
+            cvmGet(freeCameraNoise,2*i+1,2*i+1) != 0) {
+            std::cerr << "Free-camera rotation noise exceeds the configured bound\n";
+            return 1;
+        }
+    }
     kalman.setModelCam(&model);
     kalman.setMap(&gateMap);
     kalman.setModel(&vehicle);
@@ -410,6 +428,23 @@ int main()
     if (gateMap.bbdd.front()->state != SLAM::st_inited ||
         gateMap.bbdd.back()->state != SLAM::st_no_view || gateMap.visible != 1) {
         std::cerr << "Innovation gate did not retain the inlier and reject the outlier\n";
+        return 1;
+    }
+    require_close(gateMap.bbdd.front()->projx, 320, 1e-4);
+    require_close(gateMap.bbdd.front()->projy, 240, 1e-4);
+    kalman.UpdateMatrixSize();
+    cvSetIdentity(kalman.pKalman->error_cov_pre, cvRealScalar(1e-6));
+    kalman.Correct();
+    cv::Mat posterior = cv::cvarrToMat(kalman.pKalman->error_cov_post);
+    if (!cv::checkRange(posterior) ||
+        cv::norm(posterior-posterior.t(),cv::NORM_INF) > 1e-6) {
+        std::cerr << "Corrected covariance must remain finite and symmetric\n";
+        return 1;
+    }
+    cv::Mat posteriorEigenvalues;
+    if (!cv::eigen(posterior,posteriorEigenvalues) ||
+        posteriorEigenvalues.at<float>(posteriorEigenvalues.rows-1) < -1e-7) {
+        std::cerr << "Corrected covariance must remain positive semidefinite\n";
         return 1;
     }
     gateMap.bbdd.front()->pto.x += 200;
@@ -457,6 +492,214 @@ int main()
     if (!boundaryMap.bbdd.back()->projectionValid ||
         boundaryMap.bbdd.back()->projx >= 320) {
         std::cerr << "Projection did not use the predicted camera position\n";
+        return 1;
+    }
+
+    char covarianceDirectory[] = "/tmp/slam-covariance-XXXXXX";
+    if (!mkdtemp(covarianceDirectory)) {
+        std::cerr << "Cannot create covariance output test directory\n";
+        return 1;
+    }
+    const std::string covariancePath = std::string(covarianceDirectory) + "/results";
+    SLAM::CMap samplingMap;
+    samplingMap.add_key(cvPoint(320,240), descriptor, 100);
+    SLAM::CElempunto *samplePoint = samplingMap.bbdd.back();
+    samplePoint->state = SLAM::st_inited;
+    samplePoint->wx = 1.2;
+    samplePoint->wy = -0.4;
+    samplePoint->wz = 0.7;
+    samplePoint->theta = 0.4;
+    samplePoint->phi = 0.7;
+    samplePoint->rho = 1.5;
+    model.setMap(&samplingMap);
+    camera.SetRotation(&rotation_mat);
+    cvSetZero(camera.translation);
+    kalman.SetKalman(18, 0, 0);
+    cvSetZero(kalman.pKalman->error_cov_post);
+    cvmSet(kalman.pKalman->error_cov_post,12,12,0.01);
+    cvmSet(kalman.pKalman->error_cov_post,13,13,0.04);
+    cvmSet(kalman.pKalman->error_cov_post,14,14,0.09);
+
+    const unsigned long long savedRandomState = cv::theRNG().state;
+    cv::theRNG().state = 0x5eed;
+    {
+        SLAM::CDataOut output;
+        output.InitOutput(covariancePath);
+        output.setMap(&samplingMap);
+        output.setDataCam(&camera);
+        output.setModelCam(&model);
+        output.setKalman(&kalman);
+        output.Disp_out();
+    }
+    cv::theRNG().state = savedRandomState;
+
+    std::ifstream samples(covariancePath + "/disp0.txt");
+    std::vector<cv::Vec3d> sampledPoints;
+    double x, y, z;
+    int pointIndex;
+    while (samples >> x >> y >> z >> pointIndex) {
+        if (pointIndex != 0) {
+            std::cerr << "Sample output used the wrong landmark index\n";
+            return 1;
+        }
+        sampledPoints.push_back(cv::Vec3d(x,y,z));
+    }
+    samples.close();
+    if (sampledPoints.size() != 40) {
+        std::cerr << "Expected 40 samples from the landmark covariance\n";
+        return 1;
+    }
+    const double expectedCenter[] = {
+        samplePoint->wx + std::cos(samplePoint->theta)*std::sin(samplePoint->phi)/samplePoint->rho,
+        samplePoint->wy - std::sin(samplePoint->theta)/samplePoint->rho,
+        samplePoint->wz + std::cos(samplePoint->theta)*std::cos(samplePoint->phi)/samplePoint->rho
+    };
+    const double expectedVariance[] = {0.01,0.04,0.09};
+    for (int axis=0; axis<3; ++axis) {
+        double mean = 0;
+        for (const cv::Vec3d &sample : sampledPoints)
+            mean += sample[axis];
+        mean /= sampledPoints.size();
+        double variance = 0;
+        for (const cv::Vec3d &sample : sampledPoints)
+            variance += (sample[axis]-mean)*(sample[axis]-mean);
+        variance /= sampledPoints.size()-1;
+        if (std::abs(mean-expectedCenter[axis]) > 5*std::sqrt(expectedVariance[axis]/40) ||
+            variance < expectedVariance[axis]*0.2 ||
+            variance > expectedVariance[axis]*2.5) {
+            std::cerr << "Displayed landmark samples do not reflect their covariance\n";
+            return 1;
+        }
+    }
+
+    SLAM::CMap indexedMap;
+    indexedMap.add_key(cvPoint(1,1), descriptor, 100);
+    indexedMap.add_key(cvPoint(320,240), descriptor, 100);
+    SLAM::CElempunto *indexedPoint = indexedMap.bbdd.back();
+    indexedPoint->state = SLAM::st_inited;
+    indexedPoint->wx = samplePoint->wx;
+    indexedPoint->wy = samplePoint->wy;
+    indexedPoint->wz = samplePoint->wz;
+    indexedPoint->theta = samplePoint->theta;
+    indexedPoint->phi = samplePoint->phi;
+    indexedPoint->rho = samplePoint->rho;
+    model.setMap(&indexedMap);
+    kalman.SetKalman(18, 0, 0);
+    cvSetZero(kalman.pKalman->error_cov_post);
+    cvmSet(kalman.pKalman->error_cov_post,12,12,0.01);
+    cvmSet(kalman.pKalman->error_cov_post,13,13,0.04);
+    cvmSet(kalman.pKalman->error_cov_post,14,14,0.09);
+    {
+        SLAM::CDataOut output;
+        output.InitOutput(covariancePath);
+        output.setMap(&indexedMap);
+        output.setDataCam(&camera);
+        output.setModelCam(&model);
+        output.setKalman(&kalman);
+        output.Disp_out();
+        output.R_Out();
+    }
+    std::ifstream indexedSamples(covariancePath + "/disp0.txt");
+    int indexedSampleCount = 0;
+    while (indexedSamples >> x >> y >> z >> pointIndex) {
+        if (pointIndex != 1) {
+            std::cerr << "Empty map entries shifted the covariance sample index\n";
+            return 1;
+        }
+        ++indexedSampleCount;
+    }
+    indexedSamples.close();
+    if (indexedSampleCount != 40) {
+        std::cerr << "Covariance block was not found after an empty map entry\n";
+        return 1;
+    }
+    std::ifstream projectedCovariance(covariancePath + "/plot.r");
+    std::string line;
+    bool foundProjectedEllipse = false;
+    bool foundProjectedCenter = false;
+    while (std::getline(projectedCovariance,line)) {
+        if (line.find("plot3d( ellipse3d(p1,centre=") != std::string::npos)
+            foundProjectedEllipse = true;
+        const std::string prefix = "pos <- c(";
+        if (!foundProjectedCenter && line.find(prefix) == 0) {
+            std::istringstream values(line.substr(prefix.size()));
+            double centerX, centerY, centerZ;
+            char separator;
+            if (values >> centerX >> separator >> centerY >> separator >> centerZ &&
+                std::abs(centerX-expectedCenter[0]) < 1e-5 &&
+                std::abs(centerY-expectedCenter[1]) < 1e-5 &&
+                std::abs(centerZ-expectedCenter[2]) < 1e-5)
+                foundProjectedCenter = true;
+        }
+    }
+    if (!foundProjectedEllipse || !foundProjectedCenter) {
+        std::cerr << "Projected covariance must use the active block and matching world center\n";
+        return 1;
+    }
+    projectedCovariance.close();
+
+    SLAM::CMap unsynchronizedMap;
+    for (int i=0; i<2; ++i) {
+        unsynchronizedMap.add_key(cvPoint(320+i*20,240+i*10), descriptor, 100);
+        SLAM::CElempunto *point = unsynchronizedMap.bbdd.back();
+        point->state = SLAM::st_inited;
+        point->wx = point->wy = point->wz = 0;
+        point->theta = point->phi = 0;
+        point->rho = i == 0 ? 1.5 : 5;
+    }
+    model.setMap(&unsynchronizedMap);
+    kalman.setMap(&unsynchronizedMap);
+    kalman.SetKalman(18, 0, 0);
+    cvSetIdentity(kalman.pKalman->error_cov_post, cvRealScalar(0.01));
+
+    bool rejectedUnsynchronizedMap = false;
+    {
+        SLAM::CDataOut output;
+        output.InitOutput(covariancePath);
+        output.setMap(&unsynchronizedMap);
+        output.setDataCam(&camera);
+        output.setModelCam(&model);
+        output.setKalman(&kalman);
+        try {
+            output.Disp_out();
+        } catch (const cv::Exception &) {
+            rejectedUnsynchronizedMap = true;
+        }
+    }
+    if (!rejectedUnsynchronizedMap) {
+        std::cerr << "Covariance output must reject an unsynchronized landmark map\n";
+        return 1;
+    }
+
+    kalman.UpdateMatrixSize();
+    for (int i=18; i<24; ++i)
+        require_close(cvmGet(kalman.pKalman->process_noise_cov,i,i), 0, 0);
+    {
+        SLAM::CDataOut output;
+        output.InitOutput(covariancePath);
+        output.setMap(&unsynchronizedMap);
+        output.setDataCam(&camera);
+        output.setModelCam(&model);
+        output.setKalman(&kalman);
+        output.Disp_out();
+    }
+    std::ifstream synchronizedSamples(covariancePath + "/disp0.txt");
+    int synchronizedCount = 0;
+    while (synchronizedSamples >> x >> y >> z >> pointIndex) ++synchronizedCount;
+    if (synchronizedCount != 80) {
+        std::cerr << "Synchronized covariance output should sample both landmarks\n";
+        return 1;
+    }
+
+    const char *covarianceFiles[] = {"feat.txt","plot.r","cam.txt","disp0.txt"};
+    for (const char *file : covarianceFiles) {
+        if (std::remove((covariancePath + "/" + file).c_str()) != 0) {
+            std::cerr << "Cannot remove covariance test output\n";
+            return 1;
+        }
+    }
+    if (rmdir(covariancePath.c_str()) != 0 || rmdir(covarianceDirectory) != 0) {
+        std::cerr << "Cannot remove covariance test directories\n";
         return 1;
     }
 

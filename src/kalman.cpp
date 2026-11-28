@@ -21,8 +21,6 @@ void KalmanMatrices::release()
 }
 //covarianzas de las features solo
 #define MEAS_COV 1
-//process_noise_cov
-#define PROC_COV 0.01
 //error_cov_pre inicializacion completa. no importante.
 #define ERROR_COV 0.0
 //error_cov_post y  superior izquierda (camara)
@@ -303,7 +301,7 @@ void CKalman::setModel(CModel *p)
   cvSetIdentity( pKalman->transition_matrix);//, cvRealScalar(pptosBBDD->bbdd.size()*3+12) );
   transMat(pModel->getTransitionMatrix(),pKalman->transition_matrix);
 
-  cvSetIdentity( pKalman->process_noise_cov, cvRealScalar(PROC_COV) );
+  cvSetZero(pKalman->process_noise_cov);
   transMat(pModel->getProcessNoiseCov(),pKalman->process_noise_cov);
 
   if(pKalman->MP>0){
@@ -378,7 +376,7 @@ void CKalman::ProjectPrediction()
     kstate++;
   }
   for(int i =0; i<3;i++){
-    cvmSet(rotation,i,0,cvmGet(pKalman->state_pre,kstate,0)+0.0001);
+    cvmSet(rotation,i,0,cvmGet(pKalman->state_pre,kstate,0));
     kstate++;
     kstate++;
   }
@@ -529,9 +527,19 @@ void CKalman::Correct()
   /* x(k) = x'(k) + K(k)*temp5 */
   cvMatMulAdd( pKalman->gain, pKalman->temp5, pKalman->state_pre, pKalman->state_post );
 
-  /* P(k) = P'(k) - K(k)*temp2 */
-  cvGEMM( pKalman->gain, pKalman->temp2, -1, pKalman->error_cov_pre, 1,
-          pKalman->error_cov_post, 0 );
+  cv::Mat priorCovariance = cv::cvarrToMat(pKalman->error_cov_pre);
+  cv::Mat observation = cv::cvarrToMat(pKalman->measurement_matrix);
+  cv::Mat measurementNoise = cv::cvarrToMat(pKalman->measurement_noise_cov);
+  cv::Mat gain = cv::cvarrToMat(pKalman->gain);
+  cv::Mat identity = cv::Mat::eye(priorCovariance.rows, priorCovariance.cols,
+                                  priorCovariance.type());
+  cv::Mat residualTransform = identity - gain*observation;
+  cv::Mat posteriorCovariance =
+      residualTransform*priorCovariance*residualTransform.t() +
+      gain*measurementNoise*gain.t();
+  posteriorCovariance = (posteriorCovariance + posteriorCovariance.t())*0.5;
+  cv::Mat posteriorTarget = cv::cvarrToMat(pKalman->error_cov_post);
+  posteriorCovariance.copyTo(posteriorTarget);
   }
 
   int kstate=0;
@@ -731,9 +739,19 @@ void CKalman::Correct_FAST()
   /* x(k) = x'(k) + K(k)*temp5 */
   cvMatMulAdd( pKalman->gain, pKalman->temp5, pKalman->state_pre, pKalman->state_post );
 
-  /* P(k) = P'(k) - K(k)*temp2 */
-  cvGEMM( pKalman->gain, pKalman->temp2, -1, pKalman->error_cov_pre, 1,
-          pKalman->error_cov_post, 0 );
+  cv::Mat priorCovariance = cv::cvarrToMat(pKalman->error_cov_pre);
+  cv::Mat observation = cv::cvarrToMat(pKalman->measurement_matrix);
+  cv::Mat measurementNoise = cv::cvarrToMat(pKalman->measurement_noise_cov);
+  cv::Mat gain = cv::cvarrToMat(pKalman->gain);
+  cv::Mat identity = cv::Mat::eye(priorCovariance.rows, priorCovariance.cols,
+                                  priorCovariance.type());
+  cv::Mat residualTransform = identity - gain*observation;
+  cv::Mat posteriorCovariance =
+      residualTransform*priorCovariance*residualTransform.t() +
+      gain*measurementNoise*gain.t();
+  posteriorCovariance = (posteriorCovariance + posteriorCovariance.t())*0.5;
+  cv::Mat posteriorTarget = cv::cvarrToMat(pKalman->error_cov_post);
+  posteriorCovariance.copyTo(posteriorTarget);
 
 
   int kstate=0;
@@ -873,7 +891,7 @@ void CKalman::UpdateMatrixSize()
 
     submat=cvCreateMatHeader(fdims*npoints,fdims*npoints,CV_32FC1 );
     cvGetSubRect(pKalman->process_noise_cov, submat, cvRect(oldDP,oldDP,fdims*npoints,fdims*npoints));
-    cvSetIdentity(submat,cvRealScalar(PROC_COV));
+    cvSetZero(submat);
     cvReleaseMat(&submat);
 
 //    for (int i =0; i<6; i++) cvmSet(pKalman->process_noise_cov,i,i,0.01);///FIXME NO LO PILLA DEL MODELO

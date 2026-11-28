@@ -88,8 +88,6 @@ FILE *gplot=0;
 
 int iter=1;
 
-float randomVector(float max, float min);
-
 using namespace std;
 
 const char *DATA;
@@ -583,6 +581,7 @@ int main (int argc, char **argv) try
 
         cout<<"update"<<endl;
         mUpdater.update();
+        mEstimator.UpdateMatrixSize();
         cout<<"dataout"<<endl;
 
         data_out();

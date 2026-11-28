@@ -26,18 +26,14 @@ CFreeCam::CFreeCam()
                 cvmSet(TransitionMatrix,2*i+1,2*i+1,0);
         }
 
-        cvSetIdentity( ProcessNoiseCov, cvRealScalar(1) );
+        cvSetZero(ProcessNoiseCov);
 
-//covarianzas de las posicion
-   for (int i=0;i<3;i++){
-      cvmSet(ProcessNoiseCov,2*i,2*i,10);
-      cvmSet(ProcessNoiseCov,2*i+1,2*i+1,0.05);
-   }
-//covarianzas del angulo
-   for (int i=3;i<6;i++){
-      cvmSet(ProcessNoiseCov,2*i,2*i,20);
-      cvmSet(ProcessNoiseCov,2*i+1,2*i+1,0.05);
-   }
+        const double positionProcessVariance = 0.01;
+        const double rotationProcessVariance = 0.0001;
+        for (int i=0; i<3; ++i)
+            cvmSet(ProcessNoiseCov,2*i,2*i,positionProcessVariance);
+        for (int i=3; i<6; ++i)
+            cvmSet(ProcessNoiseCov,2*i,2*i,rotationProcessVariance);
 }
 
 

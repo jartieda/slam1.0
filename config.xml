@@ -3,7 +3,7 @@
 	tracker_surf
 </tracker>
 <data>
-    data/airview/Rozas4/%08d.png
+    ../../../Datos/airview/Rozas4/%08d.png
 </data>
 <gui>
 	false

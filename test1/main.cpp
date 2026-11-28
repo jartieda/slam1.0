@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <iostream>
 #include <fstream>
+#include <cmath>
 
 #include "../src/datacam.h"
 #include "../src/modelcam.h"
@@ -246,7 +247,17 @@ J=cvCreateMat(3,6,CV_32FC1);
    }
 
 
-int ii=0;
+int mapIndex=0;
+int stateIndex=0;
+int landmarkCount=0;
+for (list<CElempunto*>::iterator It=mMap.bbdd.begin();
+     It!=mMap.bbdd.end(); ++It)
+    if ((*It)->state==st_inited || (*It)->state==st_no_view)
+        ++landmarkCount;
+CvMat *stateCovariance=mKalman.pKalman->error_cov_post;
+int landmarkOffset=stateCovariance->height-landmarkCount*CKalman::fdims;
+if (landmarkOffset<0 || stateCovariance->width!=stateCovariance->height)
+    CV_Error(cv::Error::StsBadSize, "Kalman covariance does not match map landmarks");
 plotr<<"library(rgl) "<<endl;
 plotr<<"rgl.clear(\"all\")"<<endl;
 plotr<<"rgl.bg(sphere = TRUE, color = c(\"black\", \"green\"), lit = FALSE, size=2, alpha=0.2, back = \"lines\")"<<endl;
@@ -260,29 +271,37 @@ transf_cov=cvCreateMat(3,3,CV_32FC1);
 for ( list<CElempunto*>::iterator It=mMap.bbdd.begin();
             It != mMap.bbdd.end(); It++ )
 {
-     if((*It)->state>2)
+     if((*It)->state==st_inited || (*It)->state==st_no_view)
          {
+           const int block=landmarkOffset+stateIndex*CKalman::fdims;
+           if (block+CKalman::fdims>stateCovariance->height)
+               CV_Error(cv::Error::StsBadSize, "Landmark covariance block is out of bounds");
            for (int i=0; i<6 ; i++)
                for (int j=0; j<6;j++)
                    {
-                       cvmSet(cov,i,j,cvmGet(mKalman.pKalman->error_cov_post,i+12+ii*6,j+12+ii*6));
+                       cvmSet(cov,i,j,cvmGet(stateCovariance,i+block,j+block));
                    }
 
         //Jacobiano
+       const double s_th=sin((*It)->theta), c_th=cos((*It)->theta);
+       const double s_ph=sin((*It)->phi), c_ph=cos((*It)->phi);
+       const double rho=(*It)->rho;
+       if (!std::isfinite(rho) || rho==0)
+           CV_Error(cv::Error::StsBadArg, "Invalid inverse depth in covariance projection");
        cvmSet(J,0,0,1);cvmSet(J,0,1,0);cvmSet(J,0,2,0);
-       cvmSet(J,0,3,0);
-       cvmSet(J,0,4,cos((*It)->phi)/(*It)->rho);
-       cvmSet(J,0,5,-sin((*It)->phi)/((*It)->rho*(*It)->rho));
+       cvmSet(J,0,3,-s_th*s_ph/rho);
+       cvmSet(J,0,4,c_th*c_ph/rho);
+       cvmSet(J,0,5,-c_th*s_ph/(rho*rho));
 
        cvmSet(J,1,0,0);cvmSet(J,1,1,1);cvmSet(J,1,2,0);
-       cvmSet(J,1,3,-cos((*It)->theta)/(*It)->rho);
+       cvmSet(J,1,3,-c_th/rho);
        cvmSet(J,1,4,0);
-       cvmSet(J,1,5,sin((*It)->theta)/((*It)->rho*(*It)->rho));
+       cvmSet(J,1,5,s_th/(rho*rho));
 
        cvmSet(J,2,0,0);cvmSet(J,2,1,0);cvmSet(J,2,2,1);
-       cvmSet(J,2,3,0);
-       cvmSet(J,2,4,-sin((*It)->phi)/(*It)->rho);
-       cvmSet(J,2,5,-cos((*It)->phi)/((*It)->rho*(*It)->rho));
+       cvmSet(J,2,3,-s_th*c_ph/rho);
+       cvmSet(J,2,4,-c_th*s_ph/rho);
+       cvmSet(J,2,5,-c_th*c_ph/(rho*rho));
    //sx2
        double temp=0;
          for(int l=0; l<3;l++)
@@ -298,12 +317,11 @@ for ( list<CElempunto*>::iterator It=mMap.bbdd.begin();
                 cvmSet(transf_cov,l,n,temp);
             }
 
-          plotr<<"p"<<ii<< " <- matrix(c(" ;
+          plotr<<"p"<<mapIndex<< " <- matrix(c(" ;
 
            for (int i=0; i<2 ; i++)
                for (int j=0; j<3;j++)
                    {
-//                       plotr<<cvmGet(mKalman.pKalman->error_cov_post,i+12+ii*3,j+12+ii*3)<<",";
                        plotr<<cvmGet(transf_cov,i,j)<<",";
                    }
            plotr<<cvmGet(transf_cov,2,0)<<",";
@@ -311,23 +329,19 @@ for ( list<CElempunto*>::iterator It=mMap.bbdd.begin();
            plotr<<cvmGet(transf_cov,2,2);
            plotr<<"),3,3)"<<endl;
 
-       cvmSet(m,0,0,sin((*It)->phi));
-       cvmSet(m,1,0,-sin((*It)->theta));
-       cvmSet(m,2,0,cos((*It)->phi));
-       cvNormalize( m, m);
-
-           plotr<<"pos <- c("<<(*It)->wx+cvmGet(m,0,0)/(*It)->rho<<", ";
-           plotr<<(*It)->wy+cvmGet(m,1,0)/(*It)->rho<<", ";
-           plotr<<(*It)->wz+cvmGet(m,2,0)/(*It)->rho<<")"<<endl;
-           plotr<<"plot3d( ellipse3d(p"<<ii<<",centre=";
+           plotr<<"pos <- c("<<(*It)->wx+c_th*s_ph/rho<<", ";
+           plotr<<(*It)->wy-s_th/rho<<", ";
+           plotr<<(*It)->wz+c_th*c_ph/rho<<")"<<endl;
+           plotr<<"plot3d( ellipse3d(p"<<mapIndex<<",centre=";
            plotr<<"pos), col=\"blue\", alpha=0.5, add = TRUE) "<<endl;
+           ++stateIndex;
      }
-     ii++;
+     ++mapIndex;
 }
 cvReleaseMat(&cov);
 cvReleaseMat(&transf_cov);
 
-plotr<<"p"<<ii<< " <- matrix(c(" ;
+plotr<<"p"<<mapIndex<< " <- matrix(c(" ;
    for (int i=0; i<2 ; i++)
        for (int j=0; j<3;j++)
            {
@@ -340,7 +354,7 @@ plotr<<"p"<<ii<< " <- matrix(c(" ;
    plotr<<"pos <- c("<< cvmGet(mDataCam.translation,0,0)<<", ";
    plotr<< cvmGet(mDataCam.translation,1,0)<<", ";
    plotr<< cvmGet(mDataCam.translation,2,0)<<") "<<endl;
-   plotr<<"plot3d( ellipse3d(p"<<ii<<",centre=";
+   plotr<<"plot3d( ellipse3d(p"<<mapIndex<<",centre=";
            plotr<<"pos), col=\"red\", alpha=0.5, add = TRUE) "<<endl;
    plotr<<"rgl.viewpoint(45,30)"<<endl;
    plotr<<"rgl.snapshot(\"c:\\\\out"<<iter<<".png\")"<<endl;
@@ -469,7 +483,8 @@ cout <<"ITERACION: "<< iter<<endl;
 
    mKalman.UpdateMatrixSize();
 
-   // mKalman.Test();
+   mKalman.Test();
+   mKalman.UpdateMatrixSize();
    cout<<"correct"<<endl;
    mKalman.Correct();
 
