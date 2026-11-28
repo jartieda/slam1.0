@@ -1,0 +1,30 @@
+<slam>
+<tracker>
+	tracker_surf
+</tracker>
+<data>
+    data/airview/Rozas4/%08d.png
+</data>
+<gui>
+	false
+</gui>
+<frame_increment>
+    1
+</frame_increment>
+<waitkey>
+   100
+</waitkey>
+<tests>
+    <ransac></ransac>
+</tests>
+<resdir>
+    ..\\resdir\\
+</resdir>
+<vehicle id=FreeCam>
+    <data>
+        data/univ-alberta-vision-sift/image%04d.png
+    </data>
+</vehicle>
+
+</slam>
+

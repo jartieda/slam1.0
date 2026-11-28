@@ -1,0 +1,464 @@
+#include "../src/kalman.h"
+#include "../src/freecam.h"
+#include "../src/tracker_harris.h"
+#include "../src/tracker_surf.h"
+#include "../src/dataout.h"
+#include "../src/updater.h"
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <unistd.h>
+
+namespace {
+void require_close(double actual, double expected, double tolerance)
+{
+    if (std::abs(actual - expected) > tolerance || !std::isfinite(actual)) {
+        std::cerr << "Expected " << expected << ", got " << actual << '\n';
+        std::exit(1);
+    }
+}
+
+cv::Vec2d landmark_angles(const cv::Vec3d &r, const cv::Mat &calibration,
+                          double x, double y)
+{
+    cv::Mat rotation;
+    cv::Rodrigues(r, rotation);
+    cv::Mat pixel = (cv::Mat_<double>(3,1) << x, y, 1);
+    cv::Mat ray = rotation.t() * calibration.inv() * pixel;
+    double a = ray.at<double>(0), b = ray.at<double>(1), c = ray.at<double>(2);
+    return cv::Vec2d(std::atan2(-b, std::sqrt(a*a+c*c)), std::atan2(a,c));
+}
+
+class ReplacementTracker : public SLAM::CTracker {
+public:
+    void Match(IplImage *) {}
+    int getFeatDim() { return 1; }
+    void Descriptor(IplImage *, CvPoint *, int, int *) {}
+    int Init(IplImage *, int **keys, CvMat **points)
+    {
+        *keys = new int[4];
+        *points = cvCreateMat(4, 4, CV_32FC1);
+        for (int i=0; i<4; ++i) {
+            (*keys)[i] = i*50;
+            cvmSet(*points,i,0,100+i*100);
+            cvmSet(*points,i,1,100);
+            cvmSet(*points,i,2,10);
+            cvmSet(*points,i,3,0);
+        }
+        return 4;
+    }
+};
+}
+
+int main()
+{
+    char temporaryDirectory[] = "/tmp/slam-output-XXXXXX";
+    if (!mkdtemp(temporaryDirectory)) {
+        std::cerr << "Cannot create output test directory\n";
+        return 1;
+    }
+    std::string temporary(temporaryDirectory);
+    std::string outputPath = temporary + "/results";
+    {
+        SLAM::CDataOut output;
+        output.InitOutput(outputPath);
+        SLAM::CMap map;
+        unsigned char key[] = {0};
+        for (int i=0; i<2; ++i) {
+            map.add_key(cvPoint(100+i, 200+i), key, 1);
+            map.bbdd.back()->state = SLAM::st_inited;
+        }
+        output.setMap(&map);
+        output.iter = 1;
+        output.Frame();
+        output.iter = 2;
+        output.Frame();
+        for (int i=1; i<=2; ++i) {
+            std::ifstream frame(outputPath + "/frame0" + std::to_string(i) + ".txt");
+            std::string line;
+            int lines = 0;
+            while (std::getline(frame, line)) ++lines;
+            if (lines != 2) {
+                std::cerr << "Frame output should contain both points on each iteration\n";
+                return 1;
+            }
+        }
+    }
+    std::string blockedPath = temporary + "/blocked";
+    { std::ofstream blocked(blockedPath.c_str()); blocked << "not a directory"; }
+    bool rejected = false;
+    try {
+        SLAM::CDataOut output;
+        output.InitOutput(blockedPath);
+    } catch (const cv::Exception &) {
+        rejected = true;
+    }
+    if (!rejected) {
+        std::cerr << "A file must not be accepted as an output directory\n";
+        return 1;
+    }
+    const char *files[] = {"feat.txt", "plot.r", "cam.txt", "frame01.txt", "frame02.txt"};
+    for (const char *file : files) {
+        if (std::remove((outputPath + "/" + file).c_str()) != 0) {
+            std::cerr << "Cannot remove output test file\n";
+            return 1;
+        }
+    }
+    if (rmdir(outputPath.c_str()) != 0 || std::remove(blockedPath.c_str()) != 0 ||
+        rmdir(temporary.c_str()) != 0) {
+        std::cerr << "Cannot remove output test directories\n";
+        return 1;
+    }
+
+    SLAM::CDataCam camera;
+    camera.frame_width = 640;
+    camera.frame_height = 480;
+    ReplacementTracker replacementTracker;
+    SLAM::CMap replacementMap;
+    unsigned char replacementKey[] = {0};
+    replacementMap.add_key(cvPoint(100,100), replacementKey, 1);
+    replacementMap.bbdd.front()->state = SLAM::st_no_view;
+    replacementMap.visible = 0;
+    SLAM::CUpdater updater;
+    updater.setMap(&replacementMap);
+    updater.setDataCam(&camera);
+    updater.setTracker(&replacementTracker);
+    if (updater.busca_posibles_para_anadir(0, 0, 2) != 2 ||
+        replacementMap.bbdd.size() != 3 ||
+        replacementMap.bbdd.back()->pto.x != 200) {
+        std::cerr << "Replacement must respect capacity and ignore stale invisible positions\n";
+        return 1;
+    }
+    float rotation[] = {0.1f, -0.2f, 0.05f};
+    CvMat rotation_mat = cvMat(3, 1, CV_32F, rotation);
+    camera.SetRotation(&rotation_mat);
+
+    cv::Mat expected_rotation;
+    cv::Rodrigues(cv::cvarrToMat(&rotation_mat), expected_rotation);
+    require_close(cv::norm(cv::cvarrToMat(camera.rotMat), expected_rotation), 0, 1e-6);
+
+    float points[] = {1, 2, 8, 2, 1, 9, -1, 1, 7, 0, -2, 6};
+    float translation[] = {0.3f, -0.2f, 0.4f};
+    float calibration[] = {500, 0, 320, 0, 510, 240, 0, 0, 1};
+    float distortion[] = {0.01f, -0.005f, 0.001f, -0.002f};
+    float projected[8] = {};
+    float dr[24] = {}, dt[24] = {}, df[16] = {}, dc[16] = {};
+    float dk[32] = {}, dw[96] = {};
+    CvMat obj = cvMat(4, 3, CV_32F, points);
+    CvMat trans = cvMat(3, 1, CV_32F, translation);
+    CvMat intrinsics = cvMat(3, 3, CV_32F, calibration);
+    CvMat dist = cvMat(4, 1, CV_32F, distortion);
+    CvMat image = cvMat(4, 2, CV_32F, projected);
+    CvMat d_rotation = cvMat(8, 3, CV_32F, dr);
+    CvMat d_translation = cvMat(8, 3, CV_32F, dt);
+    CvMat d_focal = cvMat(8, 2, CV_32F, df);
+    CvMat d_center = cvMat(8, 2, CV_32F, dc);
+    CvMat d_distortion = cvMat(8, 4, CV_32F, dk);
+    CvMat d_world = cvMat(8, 12, CV_32F, dw);
+    SLAM::CModelCam model;
+    model.cvProjectPoints3(&obj, &rotation_mat, &trans, &intrinsics, &dist,
+                           &image, &d_rotation, &d_translation, &d_focal,
+                           &d_center, &d_distortion, &d_world);
+
+    cv::Mat cv_translation = -expected_rotation * cv::cvarrToMat(&trans);
+    std::vector<cv::Point2f> expected;
+    cv::projectPoints(cv::cvarrToMat(&obj).reshape(3), cv::cvarrToMat(&rotation_mat),
+                      cv_translation, cv::cvarrToMat(&intrinsics),
+                      cv::cvarrToMat(&dist), expected);
+    for (int i = 0; i < 4; ++i) {
+        require_close(projected[2*i], expected[i].x, 1e-3);
+        require_close(projected[2*i+1], expected[i].y, 1e-3);
+    }
+    for (float &coefficient : distortion)
+        coefficient = 0;
+    model.cvProjectPoints3(&obj, &rotation_mat, &trans, &intrinsics, &dist,
+                           &image, &d_rotation, &d_translation, &d_focal,
+                           &d_center, &d_distortion, &d_world);
+    for (int axis = 0; axis < 3; ++axis) {
+        float saved = rotation[axis];
+        float plus[8], minus[8];
+        CvMat image_plus = cvMat(4, 2, CV_32F, plus);
+        CvMat image_minus = cvMat(4, 2, CV_32F, minus);
+        rotation[axis] = saved + 0.001f;
+        model.cvProjectPoints3(&obj, &rotation_mat, &trans, &intrinsics, &dist,
+                               &image_plus, 0, 0, 0, 0, 0, 0);
+        rotation[axis] = saved - 0.001f;
+        model.cvProjectPoints3(&obj, &rotation_mat, &trans, &intrinsics, &dist,
+                               &image_minus, 0, 0, 0, 0, 0, 0);
+        rotation[axis] = saved;
+        for (int component = 0; component < 2; ++component)
+            require_close(dr[component * 3 + axis],
+                          (plus[component] - minus[component]) / 0.002, 0.05);
+    }
+
+    SLAM::CTracker_harris tracker;
+    IplImage *blank = cvCreateImage(cvSize(100, 100), IPL_DEPTH_8U, 3);
+    cvSetZero(blank);
+    int *keys = 0;
+    CvMat *features = 0;
+    if (tracker.Init(blank, &keys, &features) != 0 || keys || features) {
+        std::cerr << "A blank image should not produce Harris features\n";
+        return 1;
+    }
+    cvRectangle(blank, cvPoint(20, 20), cvPoint(70, 70), cvScalar(255, 255, 255), -1);
+    int count = tracker.Init(blank, &keys, &features);
+    if (count <= 0 || !keys || !features || features->rows != count) {
+        std::cerr << "Expected Harris features for a contrasting rectangle\n";
+        return 1;
+    }
+    delete[] keys;
+    cvReleaseMat(&features);
+    cvReleaseImage(&blank);
+
+    cv::Mat texture(220, 220, CV_8UC3);
+    cv::RNG rng(42);
+    rng.fill(texture, cv::RNG::UNIFORM, 0, 256);
+    IplImage textureHeader = cvIplImage(texture);
+    count = tracker.Init(&textureHeader, &keys, &features);
+    int selected = -1;
+    for (int i=0; i<count; ++i) {
+        double x = cvmGet(features,i,0), y = cvmGet(features,i,1);
+        if (x >= 55 && x < 165 && y >= 55 && y < 165) {
+            selected = i;
+            break;
+        }
+    }
+    if (selected < 0) {
+        std::cerr << "No interior Harris feature found\n";
+        return 1;
+    }
+    unsigned char descriptor[100];
+    for (int i=0; i<100; ++i)
+        descriptor[i] = static_cast<unsigned char>(keys[selected*100+i]);
+    CvPoint original = cvPoint(cvmGet(features,selected,0), cvmGet(features,selected,1));
+    SLAM::CMap trackedMap;
+    trackedMap.add_key(original, descriptor, 100);
+    trackedMap.bbdd.front()->state = SLAM::st_no_view;
+    trackedMap.visible = 0;
+    tracker.setMap(&trackedMap);
+    tracker.Match(&textureHeader);
+    SLAM::CElempunto *tracked = trackedMap.bbdd.front();
+    if (tracked->state != SLAM::st_inited || trackedMap.visible != 1 ||
+        std::abs(tracked->pto.x-original.x) > 1 || std::abs(tracked->pto.y-original.y) > 1) {
+        std::cerr << "Harris template did not match its original image\n";
+        return 1;
+    }
+    delete[] keys;
+    cvReleaseMat(&features);
+
+    SLAM::CSurf surf;
+    cv::Mat source = (cv::Mat_<unsigned char>(3,4) << 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    cv::Mat integral(4, 5, CV_32S);
+    IplImage sourceHeader = cvIplImage(source);
+    IplImage integralHeader = cvIplImage(integral);
+    cvIntegral(&sourceHeader, &integralHeader);
+    require_close(surf.block(1, 1, 2, 2, &integralHeader), 34, 0);
+
+    if (!std::getenv("DISPLAY") && !std::getenv("QT_QPA_PLATFORM"))
+        setenv("QT_QPA_PLATFORM", "offscreen", 1);
+    SLAM::CTracker_surf surfTracker;
+    cv::Mat surfBlank = cv::Mat::zeros(220, 220, CV_8UC3);
+    IplImage surfBlankHeader = cvIplImage(surfBlank);
+    cv::Mat flat = cv::Mat::zeros(220, 220, CV_8UC1);
+    IplImage flatHeader = cvIplImage(flat);
+    surf.img = &flatHeader;
+    int *emptyDescriptor = surf.descriptor(110, 110, 1, 0);
+    if (emptyDescriptor) {
+        delete[] emptyDescriptor;
+        std::cerr << "A flat patch should not produce a SURF descriptor\n";
+        return 1;
+    }
+    if (surfTracker.Init(&surfBlankHeader, &keys, &features) != 0 || keys || features) {
+        std::cerr << "A blank image should not produce SURF features\n";
+        return 1;
+    }
+    count = surfTracker.Init(&textureHeader, &keys, &features);
+    if (count <= 0 || !keys || !features || features->rows != count) {
+        std::cerr << "Expected valid SURF features for textured image\n";
+        return 1;
+    }
+    for (int i=0; i<count; ++i) {
+        if (cvmGet(features,i,0) <= 55 || cvmGet(features,i,0) >= 165 ||
+            cvmGet(features,i,1) <= 55 || cvmGet(features,i,1) >= 165 ||
+            cvmGet(features,i,2) < 1 || cvmGet(features,i,2) > 6) {
+            std::cerr << "SURF returned an invalid feature\n";
+            return 1;
+        }
+    }
+    unsigned char surfDescriptor[64];
+    for (int i=0; i<64; ++i)
+        surfDescriptor[i] = static_cast<unsigned char>(keys[i]);
+    CvPoint surfPoint = cvPoint(cvmGet(features,0,0), cvmGet(features,0,1));
+    SLAM::CMap surfMap;
+    surfMap.add_key(surfPoint, surfDescriptor, 64);
+    SLAM::CElempunto *surfPointState = surfMap.bbdd.back();
+    surfPointState->state = SLAM::st_inited;
+    surfPointState->projx = surfPoint.x;
+    surfPointState->projy = surfPoint.y;
+    surfPointState->projectionValid = true;
+    surfMap.add_key(surfPoint, surfDescriptor, 64);
+    SLAM::CElempunto *alreadyLost = surfMap.bbdd.back();
+    alreadyLost->state = SLAM::st_no_view;
+    alreadyLost->projx = alreadyLost->projy = 0;
+    alreadyLost->projectionValid = true;
+    surfMap.add_key(surfPoint, surfDescriptor, 64);
+    SLAM::CElempunto *pending = surfMap.bbdd.back();
+    surfMap.visible = 2;
+    surfTracker.setMap(&surfMap);
+    surfTracker.Match(&surfBlankHeader);
+    if (surfMap.visible != 1 || surfPointState->state != SLAM::st_no_view ||
+        alreadyLost->state != SLAM::st_no_view || pending->state != SLAM::st_empty) {
+        std::cerr << "SURF mishandled visibility without matching features\n";
+        return 1;
+    }
+    surfTracker.Match(&textureHeader);
+    if (surfMap.visible != 2 || surfPointState->state != SLAM::st_inited ||
+        std::abs(surfPointState->pto.x-surfPoint.x) > 1 ||
+        std::abs(surfPointState->pto.y-surfPoint.y) > 1) {
+        std::cerr << "SURF did not recover its original feature\n";
+        return 1;
+    }
+    surfPointState->projectionValid = false;
+    surfTracker.Match(&textureHeader);
+    if (surfMap.visible != 1 || surfPointState->state != SLAM::st_no_view) {
+        std::cerr << "SURF matched a landmark with an invalid projection\n";
+        return 1;
+    }
+    surfPointState->projectionValid = true;
+    surfTracker.Match(&textureHeader);
+    if (surfMap.visible != 2 || surfPointState->state != SLAM::st_inited) {
+        std::cerr << "SURF did not recover a landmark with a valid projection\n";
+        return 1;
+    }
+    delete[] keys;
+    cvReleaseMat(&features);
+
+    SLAM::CKalman kalman;
+    kalman.SetKalman(12, 2, 0);
+    cvmSet(kalman.pKalman->state_post, 0, 0, 42);
+    kalman.SetKalman(18, 4, 0);
+    require_close(cvmGet(kalman.pKalman->state_post, 0, 0), 42, 0);
+    kalman.SetKalman(12, 0, 0);
+    require_close(cvmGet(kalman.pKalman->state_post, 0, 0), 42, 0);
+
+    cvCopy(&intrinsics, camera.calibration);
+    camera.SetRotation(&rotation_mat);
+    kalman.setDataCam(&camera);
+    kalman.SetKalman(18, 0, 0);
+    cvSetIdentity(kalman.pKalman->error_cov_post);
+    kalman.NewPointCov(12, 420, 290);
+    cv::Mat calibration64;
+    cv::cvarrToMat(camera.calibration).convertTo(calibration64, CV_64F);
+    cv::Vec3d r(rotation[0],rotation[1],rotation[2]);
+    for (int i=0; i<3; ++i) {
+        cv::Vec3d plus = r, minus = r;
+        plus[i] += 1e-5;
+        minus[i] -= 1e-5;
+        cv::Vec2d numerical = (landmark_angles(plus,calibration64,420,290)
+                            - landmark_angles(minus,calibration64,420,290)) * (1.0/2e-5);
+        require_close(cvmGet(kalman.pKalman->error_cov_post,6+2*i,15), numerical[0], 1e-5);
+        require_close(cvmGet(kalman.pKalman->error_cov_post,6+2*i,16), numerical[1], 1e-5);
+    }
+    cvSetZero(kalman.pKalman->error_cov_post);
+    kalman.NewPointCov(12, 420, 290);
+    cv::Vec2d dx = (landmark_angles(r,calibration64,420.01,290)
+                  - landmark_angles(r,calibration64,419.99,290)) * 50;
+    cv::Vec2d dy = (landmark_angles(r,calibration64,420,290.01)
+                  - landmark_angles(r,calibration64,420,289.99)) * 50;
+    require_close(cvmGet(kalman.pKalman->error_cov_post,15,15),
+                  4*(dx[0]*dx[0]+dy[0]*dy[0]), 1e-9);
+    require_close(cvmGet(kalman.pKalman->error_cov_post,16,16),
+                  4*(dx[1]*dx[1]+dy[1]*dy[1]), 1e-9);
+    require_close(cvmGet(kalman.pKalman->error_cov_post,17,17), 0.3, 1e-6);
+
+    SLAM::CMap pendingMap;
+    pendingMap.add_key(cvPoint(320,240), descriptor, 100);
+    pendingMap.bbdd.front()->theta = pendingMap.bbdd.front()->phi = 0;
+    pendingMap.bbdd.front()->rho = 0;
+    pendingMap.bbdd.front()->projx = 123;
+    model.setMap(&pendingMap);
+    model.setDataCam(&camera);
+    model.ProjectPoints();
+    require_close(pendingMap.bbdd.front()->projx, 123, 0);
+
+    SLAM::CMap gateMap;
+    for (int i=0; i<3; ++i) {
+        gateMap.add_key(cvPoint(i == 2 ? 420 : 320,240), descriptor, 100);
+        SLAM::CElempunto *point = gateMap.bbdd.back();
+        point->state = i == 1 ? SLAM::st_no_view : SLAM::st_inited;
+        point->theta = point->phi = 0;
+        point->rho = 1;
+        point->wx = point->wy = point->wz = 0;
+    }
+    gateMap.visible = 2;
+    cvSetZero(&rotation_mat);
+    camera.SetRotation(&rotation_mat);
+    cvSetZero(camera.translation);
+    cvSetZero(camera.distortion);
+    model.setMap(&gateMap);
+    model.setDataCam(&camera);
+    SLAM::CFreeCam vehicle;
+    kalman.setModelCam(&model);
+    kalman.setMap(&gateMap);
+    kalman.setModel(&vehicle);
+    kalman.UpdateMatrixSize();
+    for (int i=0; i<12; ++i)
+        cvmSet(kalman.pKalman->state_post,i,0,0);
+    kalman.Predict();
+    cvSetZero(kalman.pKalman->error_cov_pre);
+    kalman.Test();
+    if (gateMap.bbdd.front()->state != SLAM::st_inited ||
+        gateMap.bbdd.back()->state != SLAM::st_no_view || gateMap.visible != 1) {
+        std::cerr << "Innovation gate did not retain the inlier and reject the outlier\n";
+        return 1;
+    }
+    gateMap.bbdd.front()->pto.x += 200;
+    kalman.UpdateMatrixSize();
+    cvSetIdentity(kalman.pKalman->error_cov_pre, cvRealScalar(100000000));
+    kalman.Test();
+    if (gateMap.visible != 0) {
+        std::cerr << "Extreme pixel residual survived the innovation gate\n";
+        return 1;
+    }
+    kalman.UpdateMatrixSize();
+    double predicted = cvmGet(kalman.pKalman->state_pre,0,0);
+    kalman.Correct();
+    require_close(cvmGet(kalman.pKalman->state_post,0,0), predicted, 0);
+
+    SLAM::CMap boundaryMap;
+    for (int i=0; i<3; ++i) {
+        boundaryMap.add_key(cvPoint(320,240), descriptor, 100);
+        SLAM::CElempunto *point = boundaryMap.bbdd.back();
+        point->state = SLAM::st_inited;
+        point->wx = point->wy = point->wz = point->theta = 0;
+        point->rho = 1;
+        point->phi = i == 0 ? 3.141592653589793 : (i == 1 ? std::atan(0.7) : 0);
+    }
+    model.setMap(&boundaryMap);
+    kalman.setMap(&boundaryMap);
+    kalman.UpdateMatrixSize();
+    for (int i=0; i<12; ++i)
+        cvmSet(kalman.pKalman->state_post,i,0,0);
+    kalman.Predict();
+    kalman.Test();
+    if (boundaryMap.bbdd.front()->projectionValid || !boundaryMap.bbdd.back()->projectionValid) {
+        std::cerr << "Landmarks behind the camera must not be projected as visible\n";
+        return 1;
+    }
+    if (boundaryMap.visible != 1 || boundaryMap.bbdd.front()->state != SLAM::st_no_view ||
+        boundaryMap.bbdd.back()->state != SLAM::st_inited) {
+        std::cerr << "Only the in-frame landmark should remain visible\n";
+        return 1;
+    }
+    kalman.UpdateMatrixSize();
+    cvmSet(kalman.pKalman->state_pre,0,0,0.1);
+    kalman.Test();
+    require_close(cvmGet(camera.translation,0,0), 0.1, 1e-6);
+    if (!boundaryMap.bbdd.back()->projectionValid ||
+        boundaryMap.bbdd.back()->projx >= 320) {
+        std::cerr << "Projection did not use the predicted camera position\n";
+        return 1;
+    }
+
+    std::cout << "OpenCV 4 compatibility checks passed\n";
+}

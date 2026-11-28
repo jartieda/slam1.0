@@ -1,0 +1,8 @@
+/build/
+/output/
+/slam
+/opencv4_test
+/out.txt
+/slam.depend
+*.o
+*.d
